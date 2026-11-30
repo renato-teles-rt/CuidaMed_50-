@@ -26,3 +26,10 @@ Entre na pasta `backend/` e siga as instruções de execução do projeto (vari�
 cd mobile
 flutter pub get
 flutter run --dart-define=API_BASE_URL=http://<IP_DA_MAQUINA>:8080
+
+```
+### 3. Web (React)
+```bash
+cd web
+npm install
+npm run dev
