@@ -1,0 +1,15 @@
+﻿# Mobile / Flutter
+mobile/build/
+mobile/.dart_tool/
+mobile/.idea/
+
+# Web / React
+web/node_modules/
+web/dist/
+web/.env
+
+# Back-end / Spring Boot
+backend/target/
+backend/.mvn/
+backend/*.db
+backend/*.sqlite
