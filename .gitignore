@@ -3,12 +3,12 @@ web/node_modules/
 dist/
 web/dist/
 target/
-beckend/**/target/
+backend/target/
 build/
 .dart_tool/
 .env
 .env.*
 web/.env
 web/.env.*
-beckend/beckend/src/main/resources/application.properties
+backend/src/main/resources/application.properties
 *.log
