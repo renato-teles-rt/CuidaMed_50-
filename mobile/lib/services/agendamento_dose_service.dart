@@ -1,5 +1,7 @@
 import 'dart:convert';
+
 import 'package:http/http.dart' as http;
+
 import 'auth_vinculo_service.dart';
 import 'session_service.dart';
 
@@ -44,7 +46,8 @@ class AgendamentoModel {
       if (id != null) 'id': id,
       if (estoqueId != null) 'estoqueId': estoqueId,
       'nomeMedicamento': nomeMedicamento.trim(),
-      if (dosagem != null && dosagem!.trim().isNotEmpty) 'dosagem': dosagem!.trim(),
+      if (dosagem != null && dosagem!.trim().isNotEmpty)
+        'dosagem': dosagem!.trim(),
       'horario': horarioFormatado,
       'ativo': ativo,
       if (googleEventId != null) 'googleEventId': googleEventId,
@@ -94,17 +97,34 @@ class ApiException implements Exception {
 }
 
 class AgendamentoDoseService {
-  // Ajuste para o IP da sua máquina na rede local ao rodar no Samsung Galaxy A13
-  static const String baseUrl = 'http://192.168.0.5:8080/api';
+  static const String _hostPadrao = String.fromEnvironment(
+    'API_BASE_URL',
+    defaultValue: 'http://192.168.0.5:8080',
+  );
+
+  static String get hostBaseUrl {
+    final limpo = _hostPadrao.trim().replaceAll(RegExp(r'/+$'), '');
+    if (limpo.toLowerCase().endsWith('/api')) {
+      return limpo.substring(0, limpo.length - 4);
+    }
+    return limpo;
+  }
+
+  static String get baseUrl => '$hostBaseUrl/api';
 
   Future _headers({
     String? googleToken,
     bool incluirGoogleToken = false,
+    int? usuarioIdOverride,
   }) async {
-    final headers = await SessionService.headersAutenticados(incluirJson: true);
+    final headers = await SessionService.headersAutenticados(
+      incluirJson: true,
+      usuarioIdOverride: usuarioIdOverride,
+    );
 
     String? tokenFinal = googleToken;
-    if (incluirGoogleToken && (tokenFinal == null || tokenFinal.trim().isEmpty)) {
+    if (incluirGoogleToken &&
+        (tokenFinal == null || tokenFinal.trim().isEmpty)) {
       tokenFinal = await AuthVinculoService.obterTokenGoogleAgenda();
     }
 
@@ -129,25 +149,34 @@ class AgendamentoDoseService {
     throw ApiException(res.statusCode, msg);
   }
 
-  Future<List<AgendamentoModel>> listarAgendamentos() async {
+  Future<List<AgendamentoModel>> listarAgendamentos({
+    int? usuarioIdOverride,
+  }) async {
     final res = await http.get(
       Uri.parse('$baseUrl/agendamentos'),
-      headers: await _headers(),
+      headers: await _headers(usuarioIdOverride: usuarioIdOverride),
     );
     if (res.statusCode < 200 || res.statusCode >= 300) {
       _throwHttpError(res, 'Erro ao buscar agendamentos.');
     }
     final list = jsonDecode(res.body) as List<dynamic>;
-    return list.map((e) => AgendamentoModel.fromJson(e as Map<String, dynamic>)).toList();
+    return list
+        .map((e) => AgendamentoModel.fromJson(e as Map<String, dynamic>))
+        .toList();
   }
 
   Future<AgendamentoModel> criarAgendamento(
     AgendamentoModel model, {
     String? googleToken,
+    int? usuarioIdOverride,
   }) async {
     final res = await http.post(
       Uri.parse('$baseUrl/agendamentos'),
-      headers: await _headers(googleToken: googleToken, incluirGoogleToken: true),
+      headers: await _headers(
+        googleToken: googleToken,
+        incluirGoogleToken: true,
+        usuarioIdOverride: usuarioIdOverride,
+      ),
       body: jsonEncode(model.toJson()),
     );
     if (res.statusCode < 200 || res.statusCode >= 300) {
@@ -158,17 +187,24 @@ class AgendamentoDoseService {
             : 'Erro ao criar agendamento.',
       );
     }
-    return AgendamentoModel.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
+    return AgendamentoModel.fromJson(
+      jsonDecode(res.body) as Map<String, dynamic>,
+    );
   }
 
   Future<AgendamentoModel> atualizarAgendamento(
     int id,
     AgendamentoModel model, {
     String? googleToken,
+    int? usuarioIdOverride,
   }) async {
     final res = await http.put(
       Uri.parse('$baseUrl/agendamentos/$id'),
-      headers: await _headers(googleToken: googleToken, incluirGoogleToken: true),
+      headers: await _headers(
+        googleToken: googleToken,
+        incluirGoogleToken: true,
+        usuarioIdOverride: usuarioIdOverride,
+      ),
       body: jsonEncode(model.toJson()),
     );
     if (res.statusCode < 200 || res.statusCode >= 300) {
@@ -179,66 +215,95 @@ class AgendamentoDoseService {
             : 'Erro ao atualizar agendamento.',
       );
     }
-    return AgendamentoModel.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
+    return AgendamentoModel.fromJson(
+      jsonDecode(res.body) as Map<String, dynamic>,
+    );
   }
 
-  Future<void> desativarAgendamento(int id) async {
+  Future<void> desativarAgendamento(int id, {int? usuarioIdOverride}) async {
     final res = await http.delete(
       Uri.parse('$baseUrl/agendamentos/$id'),
-      headers: await _headers(),
+      headers: await _headers(usuarioIdOverride: usuarioIdOverride),
     );
     if (res.statusCode < 200 || res.statusCode >= 300) {
       _throwHttpError(res, 'Erro ao desativar agendamento.');
     }
   }
 
-  Future<List<RegistroDoseModel>> listarDosesHoje() async {
+  Future<List<RegistroDoseModel>> listarDosesHoje({
+    int? usuarioIdOverride,
+  }) async {
     final res = await http.get(
       Uri.parse('$baseUrl/doses/hoje'),
-      headers: await _headers(),
+      headers: await _headers(usuarioIdOverride: usuarioIdOverride),
     );
     if (res.statusCode < 200 || res.statusCode >= 300) {
       _throwHttpError(res, 'Erro ao carregar as doses de hoje.');
     }
     final list = jsonDecode(res.body) as List<dynamic>;
-    return list.map((e) => RegistroDoseModel.fromJson(e as Map<String, dynamic>)).toList();
+    return list
+        .map((e) => RegistroDoseModel.fromJson(e as Map<String, dynamic>))
+        .toList();
   }
 
-  Future<RegistroDoseModel> confirmarDoseTomada(int doseId, {String? observacao}) async {
+  Future<RegistroDoseModel> confirmarDoseTomada(
+    int doseId, {
+    String? observacao,
+    int? usuarioIdOverride,
+  }) async {
     final uri = Uri.parse('$baseUrl/doses/$doseId/tomar').replace(
       queryParameters: (observacao != null && observacao.trim().isNotEmpty)
           ? {'observacao': observacao.trim()}
           : null,
     );
-    final res = await http.put(uri, headers: await _headers());
+    final res = await http.put(
+      uri,
+      headers: await _headers(usuarioIdOverride: usuarioIdOverride),
+    );
     if (res.statusCode < 200 || res.statusCode >= 300) {
       _throwHttpError(res, 'Erro ao confirmar dose.');
     }
-    return RegistroDoseModel.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
+    return RegistroDoseModel.fromJson(
+      jsonDecode(res.body) as Map<String, dynamic>,
+    );
   }
 
-  Future<RegistroDoseModel> marcarDosePulada(int doseId, {String? observacao}) async {
+  Future<RegistroDoseModel> marcarDosePulada(
+    int doseId, {
+    String? observacao,
+    int? usuarioIdOverride,
+  }) async {
     final uri = Uri.parse('$baseUrl/doses/$doseId/pular').replace(
       queryParameters: (observacao != null && observacao.trim().isNotEmpty)
           ? {'observacao': observacao.trim()}
           : null,
     );
-    final res = await http.put(uri, headers: await _headers());
+    final res = await http.put(
+      uri,
+      headers: await _headers(usuarioIdOverride: usuarioIdOverride),
+    );
     if (res.statusCode < 200 || res.statusCode >= 300) {
       _throwHttpError(res, 'Erro ao marcar dose como pulada.');
     }
-    return RegistroDoseModel.fromJson(jsonDecode(res.body) as Map<String, dynamic>);
+    return RegistroDoseModel.fromJson(
+      jsonDecode(res.body) as Map<String, dynamic>,
+    );
   }
 
-  Future<List<RegistroDoseModel>> listarHistoricoDose(int agendamentoId) async {
+  Future<List<RegistroDoseModel>> listarHistoricoDose(
+    int agendamentoId, {
+    int? usuarioIdOverride,
+  }) async {
     final res = await http.get(
       Uri.parse('$baseUrl/doses/agendamento/$agendamentoId'),
-      headers: await _headers(),
+      headers: await _headers(usuarioIdOverride: usuarioIdOverride),
     );
     if (res.statusCode < 200 || res.statusCode >= 300) {
       _throwHttpError(res, 'Erro ao carregar histórico de doses.');
     }
     final list = jsonDecode(res.body) as List<dynamic>;
-    return list.map((e) => RegistroDoseModel.fromJson(e as Map<String, dynamic>)).toList();
+    return list
+        .map((e) => RegistroDoseModel.fromJson(e as Map<String, dynamic>))
+        .toList();
   }
 }

@@ -5,10 +5,29 @@ import 'package:http/http.dart' as http;
 
 import '../models/usuario_model.dart';
 import '../models/vinculo_familiar_model.dart';
+import 'agendamento_dose_service.dart';
 import 'session_service.dart';
 
 class AuthVinculoService {
-  static const String _baseUrl = 'http://192.168.0.5:8080/api/auth';
+  static const String _hostDefinido = String.fromEnvironment(
+    'API_BASE_URL',
+    defaultValue: '',
+  );
+
+  static String get _baseUrl {
+    final origem = _hostDefinido.trim().isNotEmpty
+        ? _hostDefinido.trim()
+        : AgendamentoDoseService.hostBaseUrl;
+    final limpo = origem.replaceAll(RegExp(r'/+$'), '');
+    if (limpo.toLowerCase().endsWith('/api/auth')) {
+      return limpo;
+    }
+    if (limpo.toLowerCase().endsWith('/api')) {
+      return '$limpo/auth';
+    }
+    return '$limpo/api/auth';
+  }
+
   static const String _calendarScope =
       'https://www.googleapis.com/auth/calendar.events';
 
@@ -17,14 +36,15 @@ class AuthVinculoService {
 
   static final GoogleSignIn _googleSignIn = GoogleSignIn(
     scopes: ['email', 'profile', _calendarScope],
-    serverClientId:
-        '889196260347-s3j3o28mi0atsb01tqdsj4v4m23hlcrj.apps.googleusercontent.com',
+    serverClientId: '889196260347-s3j3o28mi0atsb01tqdsj4v4m23hlcrj.apps.googleusercontent.com',
   );
 
   String _extrairMensagemErro(http.Response response, String fallback) {
     try {
       if (response.bodyBytes.isNotEmpty) {
-        final dynamic decodificado = jsonDecode(utf8.decode(response.bodyBytes));
+        final dynamic decodificado = jsonDecode(
+          utf8.decode(response.bodyBytes),
+        );
         if (decodificado is Map<String, dynamic> &&
             decodificado['erro'] != null) {
           return decodificado['erro'].toString();
@@ -53,7 +73,10 @@ class AuthVinculoService {
 
     final response = await http.post(
       Uri.parse('$_baseUrl/google-token'),
-      headers: {'Content-Type': 'application/json', 'Accept': 'application/json'},
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+      },
       body: jsonEncode({'idToken': idToken, 'tipoPerfil': tipoPerfil}),
     );
 
@@ -86,8 +109,9 @@ class AuthVinculoService {
         return googleCalendarAccessToken;
       }
 
-      final bool autorizado =
-          await _googleSignIn.requestScopes([_calendarScope]);
+      final bool autorizado = await _googleSignIn.requestScopes([
+        _calendarScope,
+      ]);
       if (!autorizado) {
         return googleCalendarAccessToken;
       }

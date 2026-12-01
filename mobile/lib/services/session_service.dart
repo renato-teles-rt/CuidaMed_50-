@@ -1,4 +1,4 @@
-﻿import 'dart:convert';
+import 'dart:convert';
 
 import 'package:shared_preferences/shared_preferences.dart';
 
@@ -7,6 +7,7 @@ import 'auth_vinculo_service.dart';
 
 class SessionService {
   static const String _chaveUsuario = 'cuidamed_usuario_sessao';
+  static const String _chavePacienteAlvo = 'cuidamed_paciente_alvo_id';
 
   static Future<void> salvarSessao(UsuarioModel usuario) async {
     final prefs = await SharedPreferences.getInstance();
@@ -31,15 +32,46 @@ class SessionService {
     }
   }
 
-  static Future<int?> obterUsuarioIdAtivo() async {
-    final UsuarioModel? usuario = await obterSessaoAtiva();
-    return usuario?.id;
+  static Future<void> definirPacienteAlvoId(int? pacienteId) async {
+    final prefs = await SharedPreferences.getInstance();
+    if (pacienteId != null && pacienteId > 0) {
+      await prefs.setInt(_chavePacienteAlvo, pacienteId);
+    } else {
+      await prefs.remove(_chavePacienteAlvo);
+    }
   }
 
-  static Future<Map<String, String>> headersAutenticados({
+  static Future<int?> obterPacienteAlvoId() async {
+    final prefs = await SharedPreferences.getInstance();
+    final int? id = prefs.getInt(_chavePacienteAlvo);
+    if (id != null && id > 0) {
+      return id;
+    }
+    return null;
+  }
+
+  static Future<int?> obterUsuarioIdAtivo() async {
+    final UsuarioModel? usuario = await obterSessaoAtiva();
+    if (usuario == null) {
+      return null;
+    }
+
+    if (usuario.tipoPerfil.toUpperCase() == 'CUIDADOR') {
+      final int? pacienteAlvo = await obterPacienteAlvoId();
+      if (pacienteAlvo != null) {
+        return pacienteAlvo;
+      }
+    }
+
+    return usuario.id;
+  }
+
+  static Future headersAutenticados({
     bool incluirJson = true,
+    int? usuarioIdOverride,
   }) async {
-    final int? usuarioId = await obterUsuarioIdAtivo();
+    final int? usuarioId =
+      usuarioIdOverride ?? await obterUsuarioIdAtivo();
     final headers = <String, String>{};
 
     if (incluirJson) {
@@ -57,6 +89,7 @@ class SessionService {
   static Future<void> encerrarSessao() async {
     final prefs = await SharedPreferences.getInstance();
     await prefs.remove(_chaveUsuario);
+    await prefs.remove(_chavePacienteAlvo);
 
     try {
       await AuthVinculoService().sairGoogle();

@@ -1,3 +1,6 @@
+import 'dart:async';
+import 'dart:io';
+
 import 'package:flutter/material.dart';
 
 import '../models/usuario_model.dart';
@@ -25,7 +28,21 @@ class _LoginViewState extends State<LoginView> {
   bool _carregando = false;
   String? _erro;
 
+  String _formatarErro(Object erro) {
+    if (erro is SocketException || erro is TimeoutException) {
+      return 'Não foi possível conectar ao servidor. Verifique a conexão de rede e tente novamente.';
+    }
+    final texto = erro.toString().replaceFirst('Exception: ', '').trim();
+    if (texto.contains('SocketException') ||
+        texto.contains('Connection timed out') ||
+        texto.contains('Failed host lookup')) {
+      return 'Não foi possível alcançar o servidor. Confira a rede e tente novamente.';
+    }
+    return texto.isEmpty ? 'Erro ao realizar login com o Google.' : texto;
+  }
+
   Future<void> _fazerLoginGoogle() async {
+    if (_carregando) return;
     setState(() {
       _carregando = true;
       _erro = null;
@@ -49,8 +66,9 @@ class _LoginViewState extends State<LoginView> {
         );
       }
     } catch (e) {
+      if (!mounted) return;
       setState(() {
-        _erro = e.toString().replaceFirst('Exception: ', '');
+        _erro = _formatarErro(e);
       });
     } finally {
       if (mounted) {
@@ -107,10 +125,7 @@ class _LoginViewState extends State<LoginView> {
                     const Text(
                       'Escolha como você vai usar o aplicativo:',
                       textAlign: TextAlign.center,
-                      style: TextStyle(
-                        fontSize: 18,
-                        color: Color(0xFFCBD5E1),
-                      ),
+                      style: TextStyle(fontSize: 18, color: Color(0xFFCBD5E1)),
                     ),
                     const SizedBox(height: 24),
                     Row(
@@ -156,7 +171,16 @@ class _LoginViewState extends State<LoginView> {
                       ),
                     ElevatedButton.icon(
                       onPressed: _carregando ? null : _fazerLoginGoogle,
-                      icon: const Icon(Icons.account_circle, size: 28),
+                      icon: _carregando
+                          ? const SizedBox(
+                              width: 24,
+                              height: 24,
+                              child: CircularProgressIndicator(
+                                strokeWidth: 2.5,
+                                color: Colors.white,
+                              ),
+                            )
+                          : const Icon(Icons.account_circle, size: 28),
                       label: Text(
                         _carregando
                             ? 'Conectando...'
@@ -187,43 +211,48 @@ class _LoginViewState extends State<LoginView> {
 
   Widget _botaoPerfil(String valor, String titulo, IconData icone) {
     final bool selecionado = _tipoPerfil == valor;
-    return Material(
-      color: Colors.transparent,
-      child: InkWell(
-        onTap: _carregando ? null : () => setState(() => _tipoPerfil = valor),
-        borderRadius: BorderRadius.circular(14),
-        child: Container(
-          padding: const EdgeInsets.symmetric(vertical: 18, horizontal: 12),
-          decoration: BoxDecoration(
-            color: selecionado
-                ? _corDestaqueCiano.withValues(alpha: 0.16)
-                : _corCardNavy,
-            border: Border.all(
+    return Semantics(
+      button: true,
+      selected: selecionado,
+      label: titulo,
+      child: Material(
+        color: Colors.transparent,
+        child: InkWell(
+          onTap: _carregando ? null : () => setState(() => _tipoPerfil = valor),
+          borderRadius: BorderRadius.circular(14),
+          child: Container(
+            padding: const EdgeInsets.symmetric(vertical: 18, horizontal: 12),
+            decoration: BoxDecoration(
               color: selecionado
-                  ? _corDestaqueCiano
-                  : const Color(0xFF1E3A8A),
-              width: selecionado ? 2.5 : 1.5,
+                  ? _corDestaqueCiano.withValues(alpha: 0.16)
+                  : _corCardNavy,
+              border: Border.all(
+                color: selecionado
+                    ? _corDestaqueCiano
+                    : const Color(0xFF1E3A8A),
+                width: selecionado ? 2.5 : 1.5,
+              ),
+              borderRadius: BorderRadius.circular(14),
             ),
-            borderRadius: BorderRadius.circular(14),
-          ),
-          child: Column(
-            children: [
-              Icon(
-                icone,
-                size: 32,
-                color: selecionado ? _corDestaqueCiano : Colors.white,
-              ),
-              const SizedBox(height: 8),
-              Text(
-                titulo,
-                textAlign: TextAlign.center,
-                style: const TextStyle(
-                  fontSize: 17,
-                  fontWeight: FontWeight.bold,
-                  color: Colors.white,
+            child: Column(
+              children: [
+                Icon(
+                  icone,
+                  size: 32,
+                  color: selecionado ? _corDestaqueCiano : Colors.white,
                 ),
-              ),
-            ],
+                const SizedBox(height: 8),
+                Text(
+                  titulo,
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(
+                    fontSize: 17,
+                    fontWeight: FontWeight.bold,
+                    color: Colors.white,
+                  ),
+                ),
+              ],
+            ),
           ),
         ),
       ),

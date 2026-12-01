@@ -1,4 +1,4 @@
-export type TipoPerfil = 'PACIENTE' | 'CUIDADOR';
+export type TipoPerfil = "PACIENTE" | "CUIDADOR";
 
 export interface Usuario {
   id: number;

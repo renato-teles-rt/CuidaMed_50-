@@ -1,13 +1,16 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
+
+import '../models/medicamento_model.dart';
 import '../services/agendamento_dose_service.dart';
+import '../services/alarme_notificacao_service.dart';
+import '../services/medicamento_service.dart';
+import '../services/session_service.dart';
 
 class AgendamentosDosesView extends StatefulWidget {
   final List<String> nomesTomadosHoje;
 
-  const AgendamentosDosesView({
-    super.key,
-    this.nomesTomadosHoje = const [],
-  });
+  const AgendamentosDosesView({super.key, this.nomesTomadosHoje = const []});
 
   @override
   State<AgendamentosDosesView> createState() => _AgendamentosDosesViewState();
@@ -49,6 +52,7 @@ class _AgendamentosDosesViewState extends State<AgendamentosDosesView> {
   };
 
   final AgendamentoDoseService _service = AgendamentoDoseService();
+  final MedicamentoService _medicamentoService = MedicamentoService();
 
   bool _carregando = true;
   String? _erro;
@@ -114,6 +118,30 @@ class _AgendamentosDosesViewState extends State<AgendamentosDosesView> {
     }
   }
 
+  Future<void> _sincronizarAlarmesNativos(
+    List<_ConfiguracaoAlarme> lista,
+  ) async {
+    try {
+      final itens = lista
+          .map(
+            (a) => ItemAlarmeAgendado(
+              chaveUnica: a.agendamentoId != null
+                  ? 'ag_${a.agendamentoId}'
+                  : '${a.nomeMedicamento}_${a.horario}',
+              nomeMedicamento: a.nomeMedicamento,
+              dosagem: a.dosagem,
+              horario: a.horario,
+              horarioPreAviso: a.horarioPreAviso,
+              recorrente: a.recorrente,
+              diasSemana: a.diasSemana,
+              ativo: a.ativo,
+            ),
+          )
+          .toList();
+      await AlarmeNotificacaoService.instance.sincronizarAlarmes(itens);
+    } catch (_) {}
+  }
+
   Future<void> _carregarTudo() async {
     if (!mounted) return;
     setState(() {
@@ -164,6 +192,7 @@ class _AgendamentosDosesViewState extends State<AgendamentosDosesView> {
 
       final List<_ConfiguracaoAlarme> mapeados = [];
       for (final ag in agendamentosApi) {
+        if (!ag.ativo) continue;
         try {
           final horaCurta = _formatarHoraCurta(ag.horario);
           mapeados.add(
@@ -189,13 +218,15 @@ class _AgendamentosDosesViewState extends State<AgendamentosDosesView> {
                     anterior.nomeMedicamento.toLowerCase() &&
                 m.horario == anterior.horario,
           );
-          if (!jaExiste) {
+          if (!jaExiste && anterior.agendamentoId == null) {
             mapeados.add(anterior);
           }
         } catch (_) {}
       }
 
       mapeados.sort((a, b) => a.horario.compareTo(b.horario));
+
+      await _sincronizarAlarmesNativos(mapeados);
 
       if (!mounted) return;
       setState(() {
@@ -216,6 +247,41 @@ class _AgendamentosDosesViewState extends State<AgendamentosDosesView> {
     }
   }
 
+  Future<String?> _descontarDoEstoque(String nomeMedicamento) async {
+    final usuario = await SessionService.obterSessaoAtiva();
+    if (usuario == null) return null;
+
+    final lista = await _medicamentoService.listar(usuario.id);
+    final idx = lista.indexWhere(
+      (m) =>
+          m.nome.trim().toLowerCase() == nomeMedicamento.trim().toLowerCase(),
+    );
+    if (idx < 0) return null;
+
+    final atual = lista[idx];
+    if (atual.quantidadeTotal <= 0) {
+      return 'Atenção: ${atual.nome} já está com estoque zerado.';
+    }
+
+    final passoDose = atual.quantidadePorDose > 0 ? atual.quantidadePorDose : 1;
+    await _medicamentoService.registrarDose(usuario.id, atual.id);
+    final novaLista = await _medicamentoService.listar(usuario.id);
+    final atualizado = novaLista.firstWhere(
+      (m) => m.id == atual.id,
+      orElse: () => atual.copyWith(
+        quantidadeTotal: (atual.quantidadeTotal - passoDose).clamp(0, 999999),
+      ),
+    );
+
+    if (atualizado.statusEstoque == StatusEstoque.esgotado) {
+      return 'Estoque de ${atualizado.nome} zerou! Reponha antes da próxima dose.';
+    }
+    if (atualizado.estoqueBaixo) {
+      return 'Estoque de ${atualizado.nome} baixo (${atualizado.quantidadeTotal} restante(s)).';
+    }
+    return null;
+  }
+
   Future<void> _confirmarTomada(RegistroDoseModel dose, int index) async {
     try {
       final hora = _formatarHoraCurta(dose.agendamento.horario);
@@ -225,6 +291,10 @@ class _AgendamentosDosesViewState extends State<AgendamentosDosesView> {
         await _service.confirmarDoseTomada(dose.id);
       } catch (_) {}
 
+      final avisoEstoque = await _descontarDoEstoque(
+        dose.agendamento.nomeMedicamento,
+      );
+
       if (!mounted) return;
       setState(() {
         _dosesPendentesHoje.removeAt(index);
@@ -233,18 +303,40 @@ class _AgendamentosDosesViewState extends State<AgendamentosDosesView> {
         }
       });
 
+      final msg = avisoEstoque != null
+          ? '${dose.agendamento.nomeMedicamento} marcado como TOMADO. $avisoEstoque'
+          : '${dose.agendamento.nomeMedicamento} marcado como TOMADO e enviado ao histórico.';
+
+      ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
+    } catch (e) {
+      if (!mounted) return;
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Não foi possível confirmar: $e')));
+    }
+  }
+
+  Future<void> _desativarAlarme(_ConfiguracaoAlarme alarme) async {
+    try {
+      if (alarme.agendamentoId != null) {
+        await _service.desativarAgendamento(alarme.agendamentoId!);
+      }
+      if (!mounted) return;
+      setState(() {
+        _alarmesAtivos.remove(alarme);
+      });
+      await _sincronizarAlarmesNativos(_alarmesAtivos);
+      if (!mounted) return;
       ScaffoldMessenger.of(context).showSnackBar(
         SnackBar(
-          content: Text(
-            '${dose.agendamento.nomeMedicamento} marcado como TOMADO e enviado ao histórico.',
-          ),
+          content: Text('${alarme.nomeMedicamento} removido dos horários.'),
         ),
       );
     } catch (e) {
       if (!mounted) return;
-      ScaffoldMessenger.of(context).showSnackBar(
-        SnackBar(content: Text('Não foi possível confirmar: $e')),
-      );
+      ScaffoldMessenger.of(
+        context,
+      ).showSnackBar(SnackBar(content: Text('Erro ao remover: $e')));
     }
   }
 
@@ -269,6 +361,7 @@ class _AgendamentosDosesViewState extends State<AgendamentosDosesView> {
       bool recorrenteEditado = alarme.recorrente;
       final List<int> diasEditados = [...alarme.diasSemana];
       String? erroModal;
+      bool salvando = false;
 
       await showDialog<void>(
         context: context,
@@ -337,7 +430,7 @@ class _AgendamentosDosesViewState extends State<AgendamentosDosesView> {
                       ),
                       const SizedBox(height: 8),
                       Text(
-                        'Lembrete às $novoPreAviso (5 min antes).',
+                        'Alarmes nativos às $novoPreAviso (5 min antes) e $novaHoraTexto.',
                         style: const TextStyle(
                           fontSize: 14,
                           color: Colors.black54,
@@ -350,9 +443,8 @@ class _AgendamentosDosesViewState extends State<AgendamentosDosesView> {
                             child: ChoiceChip(
                               label: const Center(child: Text('Recorrente')),
                               selected: recorrenteEditado,
-                              onSelected: (_) => setModalState(
-                                () => recorrenteEditado = true,
-                              ),
+                              onSelected: (_) =>
+                                  setModalState(() => recorrenteEditado = true),
                             ),
                           ),
                           const SizedBox(width: 8),
@@ -405,32 +497,56 @@ class _AgendamentosDosesViewState extends State<AgendamentosDosesView> {
                 ),
                 actions: [
                   TextButton(
-                    onPressed: () => Navigator.of(ctx).pop(),
+                    onPressed: salvando ? null : () => Navigator.of(ctx).pop(),
                     child: const Text('Cancelar'),
                   ),
                   FilledButton(
-                    style:
-                        FilledButton.styleFrom(backgroundColor: _corPrimaria),
-                    onPressed: () {
-                      if (recorrenteEditado && diasEditados.isEmpty) {
-                        setModalState(() {
-                          erroModal = 'Escolha pelo menos um dia.';
-                        });
-                        return;
-                      }
-                      setState(() {
-                        alarme.horario = novaHoraTexto;
-                        alarme.horarioPreAviso = novoPreAviso;
-                        alarme.recorrente = recorrenteEditado;
-                        alarme.diasSemana = recorrenteEditado
-                            ? ([...diasEditados]..sort())
-                            : [];
-                        _alarmesAtivos
-                            .sort((a, b) => a.horario.compareTo(b.horario));
-                      });
-                      Navigator.of(ctx).pop();
-                    },
-                    child: const Text('Salvar'),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: _corPrimaria,
+                    ),
+                    onPressed: salvando
+                        ? null
+                        : () async {
+                            if (recorrenteEditado && diasEditados.isEmpty) {
+                              setModalState(() {
+                                erroModal = 'Escolha pelo menos um dia.';
+                              });
+                              return;
+                            }
+                            setModalState(() => salvando = true);
+
+                            if (alarme.agendamentoId != null) {
+                              try {
+                                await _service.atualizarAgendamento(
+                                  alarme.agendamentoId!,
+                                  AgendamentoModel(
+                                    id: alarme.agendamentoId,
+                                    nomeMedicamento: alarme.nomeMedicamento,
+                                    dosagem: alarme.dosagem,
+                                    horario: novaHoraTexto,
+                                    ativo: true,
+                                  ),
+                                );
+                              } catch (_) {}
+                            }
+
+                            setState(() {
+                              alarme.horario = novaHoraTexto;
+                              alarme.horarioPreAviso = novoPreAviso;
+                              alarme.recorrente = recorrenteEditado;
+                              alarme.diasSemana = recorrenteEditado
+                                  ? ([...diasEditados]..sort())
+                                  : [];
+                              _alarmesAtivos.sort(
+                                (a, b) => a.horario.compareTo(b.horario),
+                              );
+                            });
+
+                            await _sincronizarAlarmesNativos(_alarmesAtivos);
+                            if (!ctx.mounted) return;
+                            Navigator.of(ctx).pop();
+                          },
+                    child: Text(salvando ? 'Salvando...' : 'Salvar'),
                   ),
                 ],
               );
@@ -445,6 +561,7 @@ class _AgendamentosDosesViewState extends State<AgendamentosDosesView> {
     try {
       final nomeController = TextEditingController();
       final dosagemController = TextEditingController();
+      final estoqueController = TextEditingController();
       final List<TimeOfDay> horariosSelecionados = [
         const TimeOfDay(hour: 8, minute: 0),
       ];
@@ -485,12 +602,25 @@ class _AgendamentosDosesViewState extends State<AgendamentosDosesView> {
 
               Future<void> salvar() async {
                 final nome = nomeController.text.trim();
+                final estoqueTexto = estoqueController.text.trim();
                 if (nome.isEmpty) {
                   setModalState(() => erroModal = 'Digite o nome do remédio.');
                   return;
                 }
                 if (recorrente && diasSelecionados.isEmpty) {
                   setModalState(() => erroModal = 'Escolha ao menos um dia.');
+                  return;
+                }
+
+                final int? estoqueInformado = estoqueTexto.isEmpty
+                    ? null
+                    : int.tryParse(estoqueTexto);
+                if (estoqueTexto.isNotEmpty &&
+                    (estoqueInformado == null || estoqueInformado < 0)) {
+                  setModalState(() {
+                    erroModal =
+                        'Informe um número válido para o estoque disponível.';
+                  });
                   return;
                 }
 
@@ -505,8 +635,9 @@ class _AgendamentosDosesViewState extends State<AgendamentosDosesView> {
 
                 for (final tod in horariosSelecionados) {
                   final hTexto = _formatarTimeOfDay(tod);
+                  AgendamentoModel? criadoApi;
                   try {
-                    await _service.criarAgendamento(
+                    criadoApi = await _service.criarAgendamento(
                       AgendamentoModel(
                         nomeMedicamento: nome,
                         dosagem: dosagemLimpa,
@@ -517,15 +648,60 @@ class _AgendamentosDosesViewState extends State<AgendamentosDosesView> {
                   } catch (_) {}
                   _alarmesAtivos.add(
                     _ConfiguracaoAlarme(
+                      agendamentoId: criadoApi?.id,
                       nomeMedicamento: nome,
                       dosagem: dosagemLimpa,
                       horario: hTexto,
-                      horarioPreAviso: _calcularPreAvisoCincoMin(hTexto),
+                      horarioPreAviso: criadoApi?.horarioPreAviso != null
+                          ? _formatarHoraCurta(criadoApi!.horarioPreAviso)
+                          : _calcularPreAvisoCincoMin(hTexto),
                       recorrente: recorrente,
-                      diasSemana:
-                          recorrente ? ([...diasSelecionados]..sort()) : [],
+                      diasSemana: recorrente
+                          ? ([...diasSelecionados]..sort())
+                          : [],
                     ),
                   );
+                }
+
+                if (estoqueInformado != null) {
+                  final usuario = await SessionService.obterSessaoAtiva();
+                  if (usuario != null) {
+                    final lista = await _medicamentoService.listar(usuario.id);
+                    final idx = lista.indexWhere(
+                      (m) => m.nome.trim().toLowerCase() == nome.toLowerCase(),
+                    );
+                    final primeiroHorario = _formatarTimeOfDay(
+                      horariosSelecionados.first,
+                    );
+                    if (idx >= 0) {
+                      final existente = lista[idx];
+                      await _medicamentoService.atualizar(
+                        usuario.id,
+                        MedicamentoModel(
+                          id: existente.id,
+                          nome: existente.nome,
+                          dosagem: dosagemLimpa ?? existente.dosagem,
+                          horario: primeiroHorario,
+                          quantidadePorDose: existente.quantidadePorDose,
+                          quantidadeTotal: estoqueInformado,
+                          diasAlerta: existente.diasAlerta,
+                          observacao: existente.observacao,
+                        ),
+                      );
+                    } else {
+                      await _medicamentoService.adicionar(
+                        usuario.id,
+                        MedicamentoModel(
+                          id: DateTime.now().millisecondsSinceEpoch.toString(),
+                          nome: nome,
+                          dosagem: dosagemLimpa ?? '1 comprimido',
+                          horario: primeiroHorario,
+                          quantidadePorDose: 1,
+                          quantidadeTotal: estoqueInformado,
+                        ),
+                      );
+                    }
+                  }
                 }
 
                 if (!ctx.mounted) return;
@@ -564,6 +740,22 @@ class _AgendamentosDosesViewState extends State<AgendamentosDosesView> {
                         decoration: InputDecoration(
                           labelText: 'Comprimidos ou dose (opcional)',
                           hintText: 'Ex.: 1 comprimido ou 50 mg',
+                          border: OutlineInputBorder(
+                            borderRadius: BorderRadius.circular(12),
+                          ),
+                        ),
+                      ),
+                      const SizedBox(height: 12),
+                      TextField(
+                        controller: estoqueController,
+                        keyboardType: TextInputType.number,
+                        inputFormatters: [
+                          FilteringTextInputFormatter.digitsOnly,
+                        ],
+                        style: const TextStyle(fontSize: 18),
+                        decoration: InputDecoration(
+                          labelText: 'Estoque disponível (opcional)',
+                          hintText: 'Ex.: 30',
                           border: OutlineInputBorder(
                             borderRadius: BorderRadius.circular(12),
                           ),
@@ -612,7 +804,7 @@ class _AgendamentosDosesViewState extends State<AgendamentosDosesView> {
                                         ),
                                       ),
                                       Text(
-                                        'Lembrete às ${_calcularPreAvisoCincoMin(hTexto)}',
+                                        'Alarmes às ${_calcularPreAvisoCincoMin(hTexto)} e $hTexto',
                                         style: const TextStyle(
                                           fontSize: 13,
                                           color: Colors.black54,
@@ -702,8 +894,9 @@ class _AgendamentosDosesViewState extends State<AgendamentosDosesView> {
                     child: const Text('Cancelar'),
                   ),
                   FilledButton(
-                    style:
-                        FilledButton.styleFrom(backgroundColor: _corPrimaria),
+                    style: FilledButton.styleFrom(
+                      backgroundColor: _corPrimaria,
+                    ),
                     onPressed: salvando ? null : salvar,
                     child: Text(salvando ? 'Salvando...' : 'Salvar'),
                   ),
@@ -730,6 +923,19 @@ class _AgendamentosDosesViewState extends State<AgendamentosDosesView> {
           ),
           actions: [
             IconButton(
+              onPressed: () async {
+                await AlarmeNotificacaoService.instance.testarAlarmeImediato();
+                if (!context.mounted) return;
+                ScaffoldMessenger.of(context).showSnackBar(
+                  const SnackBar(
+                    content: Text('Teste de alarme enviado para o aparelho!'),
+                  ),
+                );
+              },
+              icon: const Icon(Icons.notifications_active, size: 25),
+              tooltip: 'Testar alarme',
+            ),
+            IconButton(
               onPressed: _carregando ? null : _carregarTudo,
               icon: const Icon(Icons.refresh, size: 26),
               tooltip: 'Atualizar',
@@ -753,311 +959,316 @@ class _AgendamentosDosesViewState extends State<AgendamentosDosesView> {
         body: _carregando
             ? const Center(child: CircularProgressIndicator())
             : _erro != null
-                ? Center(
-                    child: Padding(
-                      padding: const EdgeInsets.all(24),
-                      child: Column(
-                        mainAxisSize: MainAxisSize.min,
-                        children: [
-                          Text(
-                            _erro!,
-                            textAlign: TextAlign.center,
-                            style: const TextStyle(fontSize: 17),
-                          ),
-                          const SizedBox(height: 16),
-                          FilledButton(
-                            style: FilledButton.styleFrom(
-                              backgroundColor: _corPrimaria,
-                            ),
-                            onPressed: _carregarTudo,
-                            child: const Text('Tentar novamente'),
-                          ),
-                        ],
+            ? Center(
+                child: Padding(
+                  padding: const EdgeInsets.all(24),
+                  child: Column(
+                    mainAxisSize: MainAxisSize.min,
+                    children: [
+                      Text(
+                        _erro!,
+                        textAlign: TextAlign.center,
+                        style: const TextStyle(fontSize: 17),
+                      ),
+                      const SizedBox(height: 16),
+                      FilledButton(
+                        style: FilledButton.styleFrom(
+                          backgroundColor: _corPrimaria,
+                        ),
+                        onPressed: _carregarTudo,
+                        child: const Text('Tentar novamente'),
+                      ),
+                    ],
+                  ),
+                ),
+              )
+            : RefreshIndicator(
+                onRefresh: _carregarTudo,
+                child: ListView(
+                  padding: const EdgeInsets.all(18),
+                  children: [
+                    const Text(
+                      'Para tomar hoje',
+                      style: TextStyle(
+                        fontSize: 22,
+                        fontWeight: FontWeight.bold,
                       ),
                     ),
-                  )
-                : RefreshIndicator(
-                    onRefresh: _carregarTudo,
-                    child: ListView(
-                      padding: const EdgeInsets.all(18),
-                      children: [
-                        const Text(
-                          'Para tomar hoje',
-                          style: TextStyle(
-                            fontSize: 22,
-                            fontWeight: FontWeight.bold,
+                    const SizedBox(height: 10),
+                    if (_dosesPendentesHoje.isEmpty)
+                      Card(
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: const Padding(
+                          padding: EdgeInsets.all(18),
+                          child: Text(
+                            'Nenhuma dose pendente para hoje.',
+                            style: TextStyle(fontSize: 17),
                           ),
                         ),
-                        const SizedBox(height: 10),
-                        if (_dosesPendentesHoje.isEmpty)
-                          Card(
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(14),
-                            ),
-                            child: const Padding(
-                              padding: EdgeInsets.all(18),
-                              child: Text(
-                                'Nenhuma dose pendente para hoje.',
-                                style: TextStyle(fontSize: 17),
-                              ),
-                            ),
-                          )
-                        else
-                          ...List.generate(_dosesPendentesHoje.length, (idx) {
-                            try {
-                              final dose = _dosesPendentesHoje[idx];
-                              final horaFormatada =
-                                  _formatarHoraCurta(dose.agendamento.horario);
-                              final preAviso =
-                                  dose.agendamento.horarioPreAviso != null
-                                      ? _formatarHoraCurta(
-                                          dose.agendamento.horarioPreAviso,
-                                        )
-                                      : _calcularPreAvisoCincoMin(horaFormatada);
+                      )
+                    else
+                      ...List.generate(_dosesPendentesHoje.length, (idx) {
+                        try {
+                          final dose = _dosesPendentesHoje[idx];
+                          final horaFormatada = _formatarHoraCurta(
+                            dose.agendamento.horario,
+                          );
+                          final preAviso =
+                              dose.agendamento.horarioPreAviso != null
+                              ? _formatarHoraCurta(
+                                  dose.agendamento.horarioPreAviso,
+                                )
+                              : _calcularPreAvisoCincoMin(horaFormatada);
 
-                              return Card(
-                                margin: const EdgeInsets.only(bottom: 12),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(16),
-                                ),
-                                child: Padding(
-                                  padding: const EdgeInsets.all(16),
-                                  child: Column(
-                                    crossAxisAlignment:
-                                        CrossAxisAlignment.start,
+                          return Card(
+                            margin: const EdgeInsets.only(bottom: 12),
+                            shape: RoundedRectangleBorder(
+                              borderRadius: BorderRadius.circular(16),
+                            ),
+                            child: Padding(
+                              padding: const EdgeInsets.all(16),
+                              child: Column(
+                                crossAxisAlignment: CrossAxisAlignment.start,
+                                children: [
+                                  Row(
                                     children: [
-                                      Row(
-                                        children: [
-                                          Container(
-                                            padding: const EdgeInsets.symmetric(
-                                              horizontal: 12,
-                                              vertical: 8,
-                                            ),
-                                            decoration: BoxDecoration(
-                                              color: const Color(0xFFE3F0FA),
-                                              borderRadius:
-                                                  BorderRadius.circular(10),
-                                            ),
-                                            child: Text(
-                                              horaFormatada,
-                                              style: const TextStyle(
-                                                fontSize: 20,
-                                                fontWeight: FontWeight.bold,
-                                                color: _corPrimaria,
-                                              ),
-                                            ),
+                                      Container(
+                                        padding: const EdgeInsets.symmetric(
+                                          horizontal: 12,
+                                          vertical: 8,
+                                        ),
+                                        decoration: BoxDecoration(
+                                          color: const Color(0xFFE3F0FA),
+                                          borderRadius: BorderRadius.circular(
+                                            10,
                                           ),
-                                          const SizedBox(width: 12),
-                                          Flexible(
-                                            child: Column(
-                                              crossAxisAlignment:
-                                                  CrossAxisAlignment.start,
-                                              children: [
-                                                Text(
-                                                  dose.agendamento
-                                                      .nomeMedicamento,
-                                                  style: const TextStyle(
-                                                    fontSize: 19,
-                                                    fontWeight: FontWeight.bold,
-                                                  ),
-                                                ),
-                                                if (dose.agendamento.dosagem !=
-                                                    null)
-                                                  Text(
-                                                    dose.agendamento.dosagem!,
-                                                    style: const TextStyle(
-                                                      fontSize: 16,
-                                                      color: Colors.black54,
-                                                    ),
-                                                  ),
-                                                Text(
-                                                  'Lembrete às $preAviso',
-                                                  style: const TextStyle(
-                                                    fontSize: 14,
-                                                    color: Colors.black54,
-                                                  ),
-                                                ),
-                                              ],
-                                            ),
-                                          ),
-                                        ],
-                                      ),
-                                      const SizedBox(height: 12),
-                                      SizedBox(
-                                        width: double.infinity,
-                                        child: FilledButton(
-                                          style: FilledButton.styleFrom(
-                                            backgroundColor:
-                                                Colors.green.shade700,
-                                            padding: const EdgeInsets.symmetric(
-                                              vertical: 14,
-                                            ),
-                                          ),
-                                          onPressed: () =>
-                                              _confirmarTomada(dose, idx),
-                                          child: const Text(
-                                            'TOMADO',
-                                            style: TextStyle(
-                                              fontSize: 17,
-                                              fontWeight: FontWeight.bold,
-                                            ),
+                                        ),
+                                        child: Text(
+                                          horaFormatada,
+                                          style: const TextStyle(
+                                            fontSize: 20,
+                                            fontWeight: FontWeight.bold,
+                                            color: _corPrimaria,
                                           ),
                                         ),
                                       ),
-                                    ],
-                                  ),
-                                ),
-                              );
-                            } catch (_) {
-                              return const SizedBox.shrink();
-                            }
-                          }),
-                        const SizedBox(height: 20),
-                        const Text(
-                          'Meus horários ativos (editar aqui)',
-                          style: TextStyle(
-                            fontSize: 22,
-                            fontWeight: FontWeight.bold,
-                          ),
-                        ),
-                        const SizedBox(height: 10),
-                        if (_alarmesAtivos.isEmpty)
-                          Card(
-                            shape: RoundedRectangleBorder(
-                              borderRadius: BorderRadius.circular(14),
-                            ),
-                            child: const Padding(
-                              padding: EdgeInsets.all(18),
-                              child: Text(
-                                'Nenhum horário cadastrado ainda.',
-                                style: TextStyle(fontSize: 17),
-                              ),
-                            ),
-                          )
-                        else
-                          ..._alarmesAtivos.map((alarme) {
-                            try {
-                              final preAviso = alarme.horarioPreAviso ??
-                                  _calcularPreAvisoCincoMin(alarme.horario);
-                              return Card(
-                                margin: const EdgeInsets.only(bottom: 10),
-                                shape: RoundedRectangleBorder(
-                                  borderRadius: BorderRadius.circular(14),
-                                ),
-                                child: Padding(
-                                  padding: const EdgeInsets.all(14),
-                                  child: Row(
-                                    mainAxisAlignment:
-                                        MainAxisAlignment.spaceBetween,
-                                    children: [
+                                      const SizedBox(width: 12),
                                       Flexible(
                                         child: Column(
                                           crossAxisAlignment:
                                               CrossAxisAlignment.start,
                                           children: [
                                             Text(
-                                              '${alarme.nomeMedicamento} • ${alarme.horario}',
+                                              dose.agendamento.nomeMedicamento,
                                               style: const TextStyle(
-                                                fontSize: 18,
+                                                fontSize: 19,
                                                 fontWeight: FontWeight.bold,
                                               ),
                                             ),
-                                            const SizedBox(height: 4),
-                                            Text(
-                                              [
-                                                if (alarme.dosagem != null)
-                                                  alarme.dosagem!,
-                                                'Lembrete às $preAviso',
-                                              ].join(' • '),
-                                              style: const TextStyle(
-                                                fontSize: 15,
-                                                color: Colors.black87,
+                                            if (dose.agendamento.dosagem !=
+                                                null)
+                                              Text(
+                                                dose.agendamento.dosagem!,
+                                                style: const TextStyle(
+                                                  fontSize: 16,
+                                                  color: Colors.black54,
+                                                ),
                                               ),
-                                            ),
                                             Text(
-                                              _resumoFrequencia(alarme),
+                                              'Alarmes: $preAviso e $horaFormatada',
                                               style: const TextStyle(
                                                 fontSize: 14,
-                                                fontWeight: FontWeight.w600,
-                                                color: _corPrimaria,
+                                                color: Colors.black54,
                                               ),
                                             ),
                                           ],
                                         ),
                                       ),
-                                      const SizedBox(width: 8),
-                                      ConstrainedBox(
-                                        constraints: const BoxConstraints(
-                                          minHeight: 40,
-                                          maxWidth: 110,
-                                        ),
-                                        child: OutlinedButton(
-                                          onPressed: () =>
-                                              _abrirModalEditarAlarme(alarme),
-                                          child: const Row(
-                                            mainAxisSize: MainAxisSize.min,
-                                            children: [
-                                              Icon(Icons.edit, size: 16),
-                                              SizedBox(width: 4),
-                                              Text('Editar'),
-                                            ],
-                                          ),
-                                        ),
-                                      ),
                                     ],
                                   ),
-                                ),
-                              );
-                            } catch (_) {
-                              return const SizedBox.shrink();
-                            }
-                          }),
-                        const SizedBox(height: 20),
-                        const Text(
-                          'Histórico de hoje (tomados)',
-                          style: TextStyle(
-                            fontSize: 20,
-                            fontWeight: FontWeight.bold,
+                                  const SizedBox(height: 12),
+                                  SizedBox(
+                                    width: double.infinity,
+                                    child: FilledButton(
+                                      style: FilledButton.styleFrom(
+                                        backgroundColor: Colors.green.shade700,
+                                        padding: const EdgeInsets.symmetric(
+                                          vertical: 14,
+                                        ),
+                                      ),
+                                      onPressed: () =>
+                                          _confirmarTomada(dose, idx),
+                                      child: const Text(
+                                        'TOMADO',
+                                        style: TextStyle(
+                                          fontSize: 17,
+                                          fontWeight: FontWeight.bold,
+                                        ),
+                                      ),
+                                    ),
+                                  ),
+                                ],
+                              ),
+                            ),
+                          );
+                        } catch (_) {
+                          return const SizedBox.shrink();
+                        }
+                      }),
+                    const SizedBox(height: 20),
+                    const Text(
+                      'Meus horários ativos (editar aqui)',
+                      style: TextStyle(
+                        fontSize: 22,
+                        fontWeight: FontWeight.bold,
+                      ),
+                    ),
+                    const SizedBox(height: 10),
+                    if (_alarmesAtivos.isEmpty)
+                      Card(
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: const Padding(
+                          padding: EdgeInsets.all(18),
+                          child: Text(
+                            'Nenhum horário cadastrado ainda.',
+                            style: TextStyle(fontSize: 17),
                           ),
                         ),
-                        const SizedBox(height: 8),
-                        if (_historicoHoje.isEmpty)
-                          Card(
+                      )
+                    else
+                      ..._alarmesAtivos.map((alarme) {
+                        try {
+                          final preAviso =
+                              alarme.horarioPreAviso ??
+                              _calcularPreAvisoCincoMin(alarme.horario);
+                          return Card(
+                            margin: const EdgeInsets.only(bottom: 10),
                             shape: RoundedRectangleBorder(
                               borderRadius: BorderRadius.circular(14),
                             ),
-                            child: const Padding(
-                              padding: EdgeInsets.all(16),
-                              child: Text(
-                                'Nenhuma dose tomada hoje ainda.',
-                                style: TextStyle(fontSize: 16),
-                              ),
-                            ),
-                          )
-                        else
-                          ..._historicoHoje.map(
-                            (registro) => Card(
-                              color: Colors.green.shade50,
-                              margin: const EdgeInsets.only(bottom: 8),
-                              child: ListTile(
-                                leading: Icon(
-                                  Icons.check_circle,
-                                  color: Colors.green.shade700,
-                                ),
-                                title: Text(
-                                  registro,
-                                  style: const TextStyle(
-                                    fontWeight: FontWeight.w600,
+                            child: Padding(
+                              padding: const EdgeInsets.all(14),
+                              child: Row(
+                                mainAxisAlignment:
+                                    MainAxisAlignment.spaceBetween,
+                                children: [
+                                  Flexible(
+                                    child: Column(
+                                      crossAxisAlignment:
+                                          CrossAxisAlignment.start,
+                                      children: [
+                                        Text(
+                                          '${alarme.nomeMedicamento} • ${alarme.horario}',
+                                          style: const TextStyle(
+                                            fontSize: 18,
+                                            fontWeight: FontWeight.bold,
+                                          ),
+                                        ),
+                                        const SizedBox(height: 4),
+                                        Text(
+                                          [
+                                            if (alarme.dosagem != null)
+                                              alarme.dosagem!,
+                                            'Alarmes às $preAviso e ${alarme.horario}',
+                                          ].join(' • '),
+                                          style: const TextStyle(
+                                            fontSize: 15,
+                                            color: Colors.black87,
+                                          ),
+                                        ),
+                                        Text(
+                                          _resumoFrequencia(alarme),
+                                          style: const TextStyle(
+                                            fontSize: 14,
+                                            fontWeight: FontWeight.w600,
+                                            color: _corPrimaria,
+                                          ),
+                                        ),
+                                      ],
+                                    ),
                                   ),
-                                ),
-                                subtitle: const Text('Tomado hoje'),
+                                  const SizedBox(width: 8),
+                                  Column(
+                                    mainAxisSize: MainAxisSize.min,
+                                    children: [
+                                      OutlinedButton.icon(
+                                        onPressed: () =>
+                                            _abrirModalEditarAlarme(alarme),
+                                        icon: const Icon(Icons.edit, size: 16),
+                                        label: const Text('Editar'),
+                                      ),
+                                      TextButton.icon(
+                                        onPressed: () =>
+                                            _desativarAlarme(alarme),
+                                        style: TextButton.styleFrom(
+                                          foregroundColor: Colors.red.shade700,
+                                        ),
+                                        icon: const Icon(
+                                          Icons.delete_outline,
+                                          size: 16,
+                                        ),
+                                        label: const Text('Remover'),
+                                      ),
+                                    ],
+                                  ),
+                                ],
                               ),
                             ),
-                          ),
-                        const SizedBox(height: 84),
-                      ],
+                          );
+                        } catch (_) {
+                          return const SizedBox.shrink();
+                        }
+                      }),
+                    const SizedBox(height: 20),
+                    const Text(
+                      'Histórico de hoje (tomados)',
+                      style: TextStyle(
+                        fontSize: 20,
+                        fontWeight: FontWeight.bold,
+                      ),
                     ),
-                  ),
+                    const SizedBox(height: 8),
+                    if (_historicoHoje.isEmpty)
+                      Card(
+                        shape: RoundedRectangleBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                        child: const Padding(
+                          padding: EdgeInsets.all(16),
+                          child: Text(
+                            'Nenhuma dose tomada hoje ainda.',
+                            style: TextStyle(fontSize: 16),
+                          ),
+                        ),
+                      )
+                    else
+                      ..._historicoHoje.map(
+                        (registro) => Card(
+                          color: Colors.green.shade50,
+                          margin: const EdgeInsets.only(bottom: 8),
+                          child: ListTile(
+                            leading: Icon(
+                              Icons.check_circle,
+                              color: Colors.green.shade700,
+                            ),
+                            title: Text(
+                              registro,
+                              style: const TextStyle(
+                                fontWeight: FontWeight.w600,
+                              ),
+                            ),
+                            subtitle: const Text('Tomado hoje'),
+                          ),
+                        ),
+                      ),
+                    const SizedBox(height: 84),
+                  ],
+                ),
+              ),
       );
     } catch (e) {
       return Scaffold(

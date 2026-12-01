@@ -1,12 +1,20 @@
+import 'dart:async';
+
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
+import '../models/medicamento_model.dart';
 import '../models/usuario_model.dart';
 import '../services/agendamento_dose_service.dart';
+import '../services/alarme_notificacao_service.dart';
+import '../services/medicamento_service.dart';
 import '../services/session_service.dart';
 import 'agendamentos_doses_view.dart';
+import 'catalogo_estoque_view.dart';
 import 'login_view.dart';
 import 'painel_vinculo_view.dart';
+import 'pesquisa_ia_screen.dart';
+import 'suporte_view.dart';
 
 class ItemDoseHome {
   final int? doseId;
@@ -14,6 +22,7 @@ class ItemDoseHome {
   final String nomeMedicamento;
   String comprimidos;
   String horario;
+  String? horarioPreAviso;
   String status; // PENDENTE, ADIADO, TOMADO
 
   ItemDoseHome({
@@ -22,6 +31,7 @@ class ItemDoseHome {
     required this.nomeMedicamento,
     required this.comprimidos,
     required this.horario,
+    this.horarioPreAviso,
     this.status = 'PENDENTE',
   });
 
@@ -31,31 +41,155 @@ class ItemDoseHome {
 
 class HomePacienteView extends StatefulWidget {
   final UsuarioModel usuario;
+  final String apiBaseUrl;
 
-  const HomePacienteView({super.key, required this.usuario});
+  static const String defaultApiBaseUrl = String.fromEnvironment(
+    'API_BASE_URL',
+    defaultValue: 'http://192.168.1.100:8080',
+  );
+
+  const HomePacienteView({
+    super.key,
+    required this.usuario,
+    this.apiBaseUrl = defaultApiBaseUrl,
+  });
 
   @override
   State<HomePacienteView> createState() => _HomePacienteViewState();
 }
 
-class _HomePacienteViewState extends State<HomePacienteView> {
+class _HomePacienteViewState extends State<HomePacienteView>
+    with WidgetsBindingObserver {
   static const Color _corPrimaria = Color(0xFF0F4C81);
 
   // Cache estático em memória para preservar TOMADO e ADIADO ao voltar de outras telas
-  static final Map<String, ({String status, String horario})>
-      _ajustesRecentes = {};
+  static final Map<String, ({String status, String horario})> _ajustesRecentes =
+      {};
 
   final AgendamentoDoseService _agendamentoService = AgendamentoDoseService();
+  final MedicamentoService _medicamentoService = MedicamentoService();
+
+  Timer? _pollingTimer;
+  bool _sincronizandoSilencioso = false;
 
   bool _carregando = true;
   String? _erroConexao;
   List<ItemDoseHome> _itensAtivosHome = [];
   List<ItemDoseHome> _historicoTomados = [];
+  List<MedicamentoModel> _catalogo = [];
 
   @override
   void initState() {
     super.initState();
+    WidgetsBinding.instance.addObserver(this);
     _carregarDadosHome();
+    _pollingTimer = Timer.periodic(const Duration(seconds: 6), (_) {
+      if (mounted) {
+        _carregarDadosHome(silencioso: true);
+      }
+    });
+  }
+
+  @override
+  void didChangeAppLifecycleState(AppLifecycleState state) {
+    if (state == AppLifecycleState.resumed && mounted) {
+      _carregarDadosHome(silencioso: true);
+    }
+  }
+
+  @override
+  void dispose() {
+    WidgetsBinding.instance.removeObserver(this);
+    _pollingTimer?.cancel();
+    super.dispose();
+  }
+
+  int get _alertasEstoque => _catalogo.where((m) => m.estoqueBaixo).length;
+
+  Future<void> _sincronizarAlarmesHome(List<ItemDoseHome> ativos) async {
+    try {
+      final itensAlarme = ativos
+          .where((item) => item.status != 'TOMADO' && item.horario != '--:--')
+          .map(
+            (item) => ItemAlarmeAgendado(
+              chaveUnica: item.agendamentoId != null
+                  ? 'ag_${item.agendamentoId}'
+                  : item.chaveUnica,
+              nomeMedicamento: item.nomeMedicamento,
+              dosagem: item.comprimidos,
+              horario: item.horario,
+              horarioPreAviso:
+                  item.horarioPreAviso ?? _adicionarMinutos(item.horario, -5),
+              recorrente: item.status != 'ADIADO',
+              ativo: true,
+            ),
+          )
+          .toList();
+
+      await AlarmeNotificacaoService.instance.sincronizarAlarmes(itensAlarme);
+    } catch (_) {}
+  }
+
+  List<String> _coletarNomesMedicamentosUsuario() {
+    final nomes = <String>{};
+    for (final item in _itensAtivosHome) {
+      if (item.nomeMedicamento.trim().isNotEmpty) {
+        nomes.add(item.nomeMedicamento.trim());
+      }
+    }
+    for (final item in _historicoTomados) {
+      if (item.nomeMedicamento.trim().isNotEmpty) {
+        nomes.add(item.nomeMedicamento.trim());
+      }
+    }
+    for (final med in _catalogo) {
+      if (med.nome.trim().isNotEmpty) {
+        nomes.add(med.nome.trim());
+      }
+    }
+    return nomes.toList();
+  }
+
+  void _abrirPesquisaIa() {
+    final urlEfetiva = widget.apiBaseUrl == HomePacienteView.defaultApiBaseUrl
+        ? AgendamentoDoseService.hostBaseUrl
+        : widget.apiBaseUrl;
+
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => PesquisaIaScreen(
+          baseUrl: urlEfetiva,
+          medicamentosAtivosUsuario: _coletarNomesMedicamentosUsuario(),
+        ),
+      ),
+    );
+  }
+
+  Future<void> _abrirCatalogoEstoque() async {
+    await Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => CatalogoEstoqueView(usuario: widget.usuario),
+      ),
+    );
+    if (!mounted) return;
+    final atualizado = await _medicamentoService.sincronizar(widget.usuario.id);
+    if (mounted) {
+      setState(() => _catalogo = atualizado);
+    }
+  }
+
+  void _abrirSuporte() {
+    Navigator.push(
+      context,
+      MaterialPageRoute(
+        builder: (_) => SuporteView(
+          nomeUsuario: widget.usuario.nome,
+          perfilUsuario: 'Paciente',
+        ),
+      ),
+    );
   }
 
   String _formatarHoraCurta(String? hora) {
@@ -93,8 +227,9 @@ class _HomePacienteViewState extends State<HomePacienteView> {
       return usarComprimidos ? '1 comprimido' : '50 mg';
     }
 
-    final textoNum =
-        numero == numero.truncateToDouble() ? numero.toInt().toString() : limpo;
+    final textoNum = numero == numero.truncateToDouble()
+        ? numero.toInt().toString()
+        : limpo;
 
     if (usarComprimidos) {
       return numero == 1 ? '1 comprimido' : '$textoNum comprimidos';
@@ -103,12 +238,20 @@ class _HomePacienteViewState extends State<HomePacienteView> {
     }
   }
 
-  Future<void> _carregarDadosHome() async {
-    if (!mounted) return;
-    setState(() {
-      _carregando = true;
-      _erroConexao = null;
-    });
+  Future<void> _carregarDadosHome({bool silencioso = false}) async {
+    if (_sincronizandoSilencioso) return;
+    if (silencioso) {
+      _sincronizandoSilencioso = true;
+    } else if (mounted) {
+      setState(() {
+        _carregando = true;
+        _erroConexao = null;
+      });
+    }
+
+    final catalogoAtual = await _medicamentoService.sincronizar(
+      widget.usuario.id,
+    );
 
     List<RegistroDoseModel> doses = [];
     List<AgendamentoModel> agendamentos = [];
@@ -120,15 +263,26 @@ class _HomePacienteViewState extends State<HomePacienteView> {
     try {
       agendamentos = await _agendamentoService.listarAgendamentos();
     } catch (_) {
-      if (doses.isEmpty && _itensAtivosHome.isEmpty && _ajustesRecentes.isEmpty) {
+      _sincronizandoSilencioso = false;
+      if (!silencioso &&
+          doses.isEmpty &&
+          _itensAtivosHome.isEmpty &&
+          _ajustesRecentes.isEmpty) {
         if (!mounted) return;
         setState(() {
+          _catalogo = catalogoAtual;
           _erroConexao =
               'Não foi possível carregar seus remédios agora. Confira a conexão com o servidor.';
           _carregando = false;
         });
         return;
       }
+      if (!mounted) return;
+      setState(() {
+        _catalogo = catalogoAtual;
+        if (!silencioso) _carregando = false;
+      });
+      return;
     }
 
     final List<ItemDoseHome> ativos = [];
@@ -136,17 +290,31 @@ class _HomePacienteViewState extends State<HomePacienteView> {
 
     for (final dose in doses) {
       final horaApi = _formatarHoraCurta(dose.agendamento.horario);
-      final qtd = (dose.agendamento.dosagem != null &&
+      final qtd =
+          (dose.agendamento.dosagem != null &&
               dose.agendamento.dosagem!.trim().isNotEmpty)
           ? dose.agendamento.dosagem!.trim()
           : '1 comprimido';
 
       final chaveBase =
           '${dose.agendamento.id ?? 'sem_id'}_${dose.agendamento.nomeMedicamento.toLowerCase()}_$horaApi';
-      final ajuste = _ajustesRecentes[chaveBase];
+      final statusServidor = dose.status.toUpperCase();
+      final ajuste = statusServidor == 'TOMADO'
+          ? null
+          : _ajustesRecentes[chaveBase];
 
-      final statusFinal = ajuste?.status ?? dose.status.toUpperCase();
+      if (statusServidor == 'TOMADO') {
+        _ajustesRecentes.remove(chaveBase);
+      }
+
+      final statusFinal = ajuste?.status ?? statusServidor;
       final horarioFinal = ajuste?.horario ?? horaApi;
+      final preAvisoFinal =
+          ajuste == null && dose.agendamento.horarioPreAviso != null
+          ? _formatarHoraCurta(dose.agendamento.horarioPreAviso)
+          : (horarioFinal != '--:--'
+                ? _adicionarMinutos(horarioFinal, -5)
+                : null);
 
       final item = ItemDoseHome(
         doseId: dose.id,
@@ -154,6 +322,7 @@ class _HomePacienteViewState extends State<HomePacienteView> {
         nomeMedicamento: dose.agendamento.nomeMedicamento,
         comprimidos: qtd,
         horario: horarioFinal,
+        horarioPreAviso: preAvisoFinal,
         status: statusFinal,
       );
 
@@ -176,6 +345,11 @@ class _HomePacienteViewState extends State<HomePacienteView> {
       final ajuste = _ajustesRecentes[chaveBase];
       final statusFinal = ajuste?.status ?? 'PENDENTE';
       final horarioFinal = ajuste?.horario ?? horaApi;
+      final preAvisoFinal = ajuste == null && ag.horarioPreAviso != null
+          ? _formatarHoraCurta(ag.horarioPreAviso)
+          : (horarioFinal != '--:--'
+                ? _adicionarMinutos(horarioFinal, -5)
+                : null);
 
       final jaExisteEmAtivos = ativos.any(
         (i) =>
@@ -198,6 +372,7 @@ class _HomePacienteViewState extends State<HomePacienteView> {
           nomeMedicamento: ag.nomeMedicamento,
           comprimidos: qtd,
           horario: horarioFinal,
+          horarioPreAviso: preAvisoFinal,
           status: statusFinal,
         );
         if (statusFinal == 'TOMADO') {
@@ -211,12 +386,100 @@ class _HomePacienteViewState extends State<HomePacienteView> {
     ativos.sort((a, b) => a.horario.compareTo(b.horario));
     tomados.sort((a, b) => a.horario.compareTo(b.horario));
 
+    await _sincronizarAlarmesHome(ativos);
+
+    _sincronizandoSilencioso = false;
     if (!mounted) return;
     setState(() {
+      _catalogo = catalogoAtual;
       _itensAtivosHome = ativos;
       _historicoTomados = tomados;
-      _carregando = false;
+      _erroConexao = null;
+      if (!silencioso) {
+        _carregando = false;
+      }
     });
+  }
+
+  /// Sincroniza a quantidade inicial informada no cadastro rápido da Home
+  /// com o catálogo de estoque (local e back-end).
+  Future<void> _registrarEstoqueInicial({
+    required String nome,
+    required String dosagem,
+    required String horario,
+    required int quantidadePorDose,
+    required int quantidadeDisponivel,
+  }) async {
+    final lista = await _medicamentoService.listar(widget.usuario.id);
+    final idx = lista.indexWhere(
+      (m) => m.nome.trim().toLowerCase() == nome.trim().toLowerCase(),
+    );
+
+    if (idx >= 0) {
+      final existente = lista[idx];
+      await _medicamentoService.atualizar(
+        widget.usuario.id,
+        MedicamentoModel(
+          id: existente.id,
+          nome: existente.nome,
+          dosagem: dosagem,
+          horario: horario,
+          quantidadePorDose: quantidadePorDose,
+          quantidadeTotal: quantidadeDisponivel,
+          diasAlerta: existente.diasAlerta,
+          observacao: existente.observacao,
+        ),
+      );
+    } else {
+      await _medicamentoService.adicionar(
+        widget.usuario.id,
+        MedicamentoModel(
+          id: DateTime.now().millisecondsSinceEpoch.toString(),
+          nome: nome,
+          dosagem: dosagem,
+          horario: horario,
+          quantidadePorDose: quantidadePorDose,
+          quantidadeTotal: quantidadeDisponivel,
+        ),
+      );
+    }
+  }
+
+  /// Desconta automaticamente uma dose do estoque do catálogo (local + back-end).
+  Future<String?> _descontarDoEstoque(String nomeMedicamento) async {
+    final lista = await _medicamentoService.listar(widget.usuario.id);
+    final idx = lista.indexWhere(
+      (m) =>
+          m.nome.trim().toLowerCase() == nomeMedicamento.trim().toLowerCase(),
+    );
+    if (idx < 0) return null;
+
+    final atual = lista[idx];
+    if (atual.quantidadeTotal <= 0) {
+      return 'Atenção: ${atual.nome} já está com estoque zerado.';
+    }
+
+    await _medicamentoService.registrarDose(widget.usuario.id, atual.id);
+    final novaLista = await _medicamentoService.listar(widget.usuario.id);
+    if (mounted) {
+      setState(() => _catalogo = novaLista);
+    }
+
+    final atualizado = novaLista.firstWhere(
+      (m) => m.id == atual.id,
+      orElse: () => atual.copyWith(
+        quantidadeTotal: (atual.quantidadeTotal - atual.quantidadePorDose)
+            .clamp(0, 999999),
+      ),
+    );
+
+    if (atualizado.statusEstoque == StatusEstoque.esgotado) {
+      return 'Estoque de ${atualizado.nome} zerou! Reponha antes da próxima dose.';
+    }
+    if (atualizado.estoqueBaixo) {
+      return 'Estoque de ${atualizado.nome} baixo (${atualizado.quantidadeTotal} restante(s)).';
+    }
+    return null;
   }
 
   Future<void> _marcarTomado(ItemDoseHome item, int index) async {
@@ -227,6 +490,8 @@ class _HomePacienteViewState extends State<HomePacienteView> {
       }
     } catch (_) {}
 
+    final avisoEstoque = await _descontarDoEstoque(item.nomeMedicamento);
+
     if (!mounted) return;
     _ajustesRecentes[chave] = (status: 'TOMADO', horario: item.horario);
 
@@ -236,13 +501,11 @@ class _HomePacienteViewState extends State<HomePacienteView> {
       _historicoTomados.add(item);
     });
 
-    ScaffoldMessenger.of(context).showSnackBar(
-      SnackBar(
-        content: Text(
-          '${item.nomeMedicamento} marcado como TOMADO e movido para o histórico.',
-        ),
-      ),
-    );
+    final msg = avisoEstoque != null
+        ? '${item.nomeMedicamento} marcado como TOMADO. $avisoEstoque'
+        : '${item.nomeMedicamento} marcado como TOMADO e movido para o histórico.';
+
+    ScaffoldMessenger.of(context).showSnackBar(SnackBar(content: Text(msg)));
   }
 
   Future<void> _abrirOpcoesAdiar(ItemDoseHome item) async {
@@ -252,16 +515,24 @@ class _HomePacienteViewState extends State<HomePacienteView> {
         borderRadius: BorderRadius.vertical(top: Radius.circular(24)),
       ),
       builder: (sheetCtx) {
-        void aplicarNovoHorario(String novoHorario, String descricao) {
+        Future<void> aplicarNovoHorario(
+          String novoHorario,
+          String descricao,
+        ) async {
           final chave = item.chaveUnica;
+          final novoPreAviso = _adicionarMinutos(novoHorario, -5);
           _ajustesRecentes[chave] = (status: 'ADIADO', horario: novoHorario);
 
           setState(() {
             item.horario = novoHorario;
+            item.horarioPreAviso = novoPreAviso;
             item.status = 'ADIADO';
             _itensAtivosHome.sort((a, b) => a.horario.compareTo(b.horario));
           });
 
+          await _sincronizarAlarmesHome(_itensAtivosHome);
+
+          if (!sheetCtx.mounted) return;
           Navigator.pop(sheetCtx);
           if (!mounted) return;
           ScaffoldMessenger.of(context).showSnackBar(
@@ -367,12 +638,11 @@ class _HomePacienteViewState extends State<HomePacienteView> {
                 onPressed: () async {
                   final partes = item.horario.split(':');
                   final horaInicial = TimeOfDay(
-                    hour: (int.tryParse(partes.isNotEmpty ? partes[0] : '8') ??
-                            8)
-                        .clamp(0, 23),
+                    hour:
+                        (int.tryParse(partes.isNotEmpty ? partes[0] : '8') ?? 8)
+                            .clamp(0, 23),
                     minute:
-                        (int.tryParse(partes.length > 1 ? partes[1] : '0') ??
-                                0)
+                        (int.tryParse(partes.length > 1 ? partes[1] : '0') ?? 0)
                             .clamp(0, 59),
                   );
                   final escolhido = await showTimePicker(
@@ -381,7 +651,7 @@ class _HomePacienteViewState extends State<HomePacienteView> {
                   );
                   if (escolhido == null || !sheetCtx.mounted) return;
                   final horaFormatada = _formatarTimeOfDay(escolhido);
-                  aplicarNovoHorario(
+                  await aplicarNovoHorario(
                     horaFormatada,
                     'horário personalizado',
                   );
@@ -408,6 +678,7 @@ class _HomePacienteViewState extends State<HomePacienteView> {
   void _abrirFormularioNovoRemedio() {
     final nomeController = TextEditingController();
     final valorMedidaController = TextEditingController();
+    final estoqueDisponivelController = TextEditingController();
     bool usarComprimidos = true;
     TimeOfDay horarioSelecionado = const TimeOfDay(hour: 8, minute: 0);
     bool salvando = false;
@@ -427,6 +698,7 @@ class _HomePacienteViewState extends State<HomePacienteView> {
             Future<void> salvarNoServidor() async {
               final nome = nomeController.text.trim();
               final medidaTexto = valorMedidaController.text.trim();
+              final estoqueTexto = estoqueDisponivelController.text.trim();
 
               if (nome.isEmpty) {
                 setModalState(() {
@@ -444,6 +716,18 @@ class _HomePacienteViewState extends State<HomePacienteView> {
                 return;
               }
 
+              final int? estoqueInformado = estoqueTexto.isEmpty
+                  ? null
+                  : int.tryParse(estoqueTexto);
+              if (estoqueTexto.isNotEmpty &&
+                  (estoqueInformado == null || estoqueInformado < 0)) {
+                setModalState(() {
+                  erroModal =
+                      'Informe um número válido para a quantidade disponível.';
+                });
+                return;
+              }
+
               setModalState(() {
                 salvando = true;
                 erroModal = null;
@@ -453,6 +737,12 @@ class _HomePacienteViewState extends State<HomePacienteView> {
                 medidaTexto,
                 usarComprimidos: usarComprimidos,
               );
+
+              final numeroMedida =
+                  double.tryParse(medidaTexto.replaceAll(',', '.')) ?? 1;
+              final qtdPorDose = usarComprimidos && numeroMedida >= 1
+                  ? numeroMedida.ceil()
+                  : 1;
 
               try {
                 await _agendamentoService.criarAgendamento(
@@ -464,6 +754,16 @@ class _HomePacienteViewState extends State<HomePacienteView> {
                   ),
                 );
 
+                if (estoqueInformado != null) {
+                  await _registrarEstoqueInicial(
+                    nome: nome,
+                    dosagem: medidaFinal,
+                    horario: horarioFormatado,
+                    quantidadePorDose: qtdPorDose,
+                    quantidadeDisponivel: estoqueInformado,
+                  );
+                }
+
                 if (!sheetContext.mounted) return;
                 Navigator.pop(sheetContext);
 
@@ -471,10 +771,13 @@ class _HomePacienteViewState extends State<HomePacienteView> {
                 await _carregarDadosHome();
                 if (!mounted) return;
 
+                final textoEstoque = estoqueInformado != null
+                    ? ' Estoque registrado: $estoqueInformado unidade(s).'
+                    : '';
                 ScaffoldMessenger.of(context).showSnackBar(
                   SnackBar(
                     content: Text(
-                      '$nome adicionado para hoje às $horarioFormatado.',
+                      '$nome adicionado para hoje às $horarioFormatado.$textoEstoque',
                     ),
                   ),
                 );
@@ -484,15 +787,30 @@ class _HomePacienteViewState extends State<HomePacienteView> {
                   erroModal = e.message;
                 });
               } catch (_) {
+                if (estoqueInformado != null) {
+                  await _registrarEstoqueInicial(
+                    nome: nome,
+                    dosagem: medidaFinal,
+                    horario: horarioFormatado,
+                    quantidadePorDose: qtdPorDose,
+                    quantidadeDisponivel: estoqueInformado,
+                  );
+                }
                 if (!sheetContext.mounted) return;
                 Navigator.pop(sheetContext);
                 if (!mounted) return;
+                final atualizado = await _medicamentoService.listar(
+                  widget.usuario.id,
+                );
+                if (!mounted) return;
                 setState(() {
+                  _catalogo = atualizado;
                   _itensAtivosHome.add(
                     ItemDoseHome(
                       nomeMedicamento: nome,
                       comprimidos: medidaFinal,
                       horario: horarioFormatado,
+                      horarioPreAviso: _adicionarMinutos(horarioFormatado, -5),
                       status: 'PENDENTE',
                     ),
                   );
@@ -500,6 +818,7 @@ class _HomePacienteViewState extends State<HomePacienteView> {
                     (a, b) => a.horario.compareTo(b.horario),
                   );
                 });
+                await _sincronizarAlarmesHome(_itensAtivosHome);
               }
             }
 
@@ -602,8 +921,9 @@ class _HomePacienteViewState extends State<HomePacienteView> {
                     const SizedBox(height: 12),
                     TextField(
                       controller: valorMedidaController,
-                      keyboardType:
-                          const TextInputType.numberWithOptions(decimal: true),
+                      keyboardType: const TextInputType.numberWithOptions(
+                        decimal: true,
+                      ),
                       inputFormatters: [
                         FilteringTextInputFormatter.allow(RegExp(r'[0-9.,]')),
                       ],
@@ -678,6 +998,28 @@ class _HomePacienteViewState extends State<HomePacienteView> {
                         ),
                       ),
                     ),
+                    const SizedBox(height: 16),
+                    TextField(
+                      controller: estoqueDisponivelController,
+                      keyboardType: TextInputType.number,
+                      inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+                      style: const TextStyle(fontSize: 19),
+                      decoration: InputDecoration(
+                        labelText:
+                            'Quantidade disponível no estoque (opcional)',
+                        hintText: 'Ex.: 30 (comprimidos ou unidades na caixa)',
+                        helperText:
+                            'Desconta automaticamente ao marcar como TOMADO.',
+                        helperStyle: const TextStyle(fontSize: 14),
+                        prefixIcon: const Icon(
+                          Icons.inventory_2_outlined,
+                          color: _corPrimaria,
+                        ),
+                        border: OutlineInputBorder(
+                          borderRadius: BorderRadius.circular(14),
+                        ),
+                      ),
+                    ),
                     if (erroModal != null) ...[
                       const SizedBox(height: 12),
                       Text(
@@ -734,6 +1076,34 @@ class _HomePacienteViewState extends State<HomePacienteView> {
         automaticallyImplyLeading: false,
         actions: [
           IconButton(
+            icon: const Icon(Icons.notifications_active, size: 25),
+            tooltip: 'Testar alarme',
+            onPressed: () async {
+              await AlarmeNotificacaoService.instance.testarAlarmeImediato();
+              if (!context.mounted) return;
+              ScaffoldMessenger.of(context).showSnackBar(
+                const SnackBar(
+                  content: Text('Teste de alarme enviado para o aparelho!'),
+                ),
+              );
+            },
+          ),
+          IconButton(
+            icon: const Icon(Icons.inventory_2_outlined, size: 25),
+            tooltip: 'Catálogo e estoque',
+            onPressed: _abrirCatalogoEstoque,
+          ),
+          IconButton(
+            icon: const Icon(Icons.auto_awesome, size: 25),
+            tooltip: 'Pesquisar bula e interações (I.A.)',
+            onPressed: _abrirPesquisaIa,
+          ),
+          IconButton(
+            icon: const Icon(Icons.support_agent, size: 26),
+            tooltip: 'Ajuda e suporte',
+            onPressed: _abrirSuporte,
+          ),
+          IconButton(
             icon: const Icon(Icons.people_alt_outlined, size: 26),
             tooltip: 'Família e cuidadores',
             onPressed: () {
@@ -766,8 +1136,8 @@ class _HomePacienteViewState extends State<HomePacienteView> {
               _carregando
                   ? 'Carregando seus remédios de hoje...'
                   : totalHoje == 0
-                      ? 'Nenhum remédio programado para hoje.'
-                      : 'Tomados hoje: ${_historicoTomados.length} de $totalHoje.',
+                  ? 'Nenhum remédio programado para hoje.'
+                  : 'Tomados hoje: ${_historicoTomados.length} de $totalHoje.',
               style: const TextStyle(fontSize: 17, color: Colors.black54),
             ),
             const SizedBox(height: 16),
@@ -792,9 +1162,8 @@ class _HomePacienteViewState extends State<HomePacienteView> {
                 await Navigator.push(
                   context,
                   MaterialPageRoute(
-                    builder: (_) => AgendamentosDosesView(
-                      nomesTomadosHoje: nomesTomados,
-                    ),
+                    builder: (_) =>
+                        AgendamentosDosesView(nomesTomadosHoje: nomesTomados),
                   ),
                 );
                 if (mounted) {
@@ -807,220 +1176,306 @@ class _HomePacienteViewState extends State<HomePacienteView> {
                 style: TextStyle(fontSize: 18, fontWeight: FontWeight.bold),
               ),
             ),
+            const SizedBox(height: 10),
+            OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                backgroundColor: _alertasEstoque > 0
+                    ? Colors.orange.shade50
+                    : Colors.white,
+                foregroundColor: _alertasEstoque > 0
+                    ? Colors.orange.shade900
+                    : _corPrimaria,
+                side: BorderSide(
+                  color: _alertasEstoque > 0
+                      ? Colors.orange.shade700
+                      : _corPrimaria,
+                  width: 1.5,
+                ),
+                padding: const EdgeInsets.symmetric(
+                  vertical: 15,
+                  horizontal: 18,
+                ),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
+              ),
+              onPressed: _abrirCatalogoEstoque,
+              icon: Icon(
+                _alertasEstoque > 0
+                    ? Icons.warning_amber_rounded
+                    : Icons.inventory_2_outlined,
+                size: 22,
+              ),
+              label: Text(
+                _alertasEstoque > 0
+                    ? 'Catálogo e estoque ($_alertasEstoque em alerta)'
+                    : 'Catálogo e estoque',
+                style: const TextStyle(
+                  fontSize: 17,
+                  fontWeight: FontWeight.bold,
+                ),
+              ),
+            ),
+            const SizedBox(height: 10),
+            ElevatedButton.icon(
+              style: ElevatedButton.styleFrom(
+                backgroundColor: Colors.white,
+                foregroundColor: _corPrimaria,
+                elevation: 0,
+                side: const BorderSide(color: _corPrimaria, width: 1.5),
+                padding: const EdgeInsets.symmetric(
+                  vertical: 15,
+                  horizontal: 18,
+                ),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
+              ),
+              onPressed: _abrirPesquisaIa,
+              icon: const Icon(Icons.auto_awesome, size: 22),
+              label: const Text(
+                'Pesquisar bula e interações (I.A.)',
+                style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+              ),
+            ),
+            const SizedBox(height: 10),
+            OutlinedButton.icon(
+              style: OutlinedButton.styleFrom(
+                backgroundColor: Colors.white,
+                foregroundColor: _corPrimaria,
+                side: const BorderSide(color: _corPrimaria, width: 1.5),
+                padding: const EdgeInsets.symmetric(
+                  vertical: 14,
+                  horizontal: 18,
+                ),
+                shape: RoundedRectangleBorder(
+                  borderRadius: BorderRadius.circular(14),
+                ),
+              ),
+              onPressed: _abrirSuporte,
+              icon: const Icon(Icons.support_agent, size: 22),
+              label: const Text(
+                'Ajuda e suporte',
+                style: TextStyle(fontSize: 17, fontWeight: FontWeight.bold),
+              ),
+            ),
             const SizedBox(height: 20),
             Expanded(
               child: _carregando
                   ? const Center(child: CircularProgressIndicator())
                   : _erroConexao != null
-                      ? Center(
-                          child: Column(
-                            mainAxisAlignment: MainAxisAlignment.center,
-                            children: [
-                              Text(
-                                _erroConexao!,
-                                style: const TextStyle(fontSize: 17),
-                                textAlign: TextAlign.center,
-                              ),
-                              const SizedBox(height: 14),
-                              ElevatedButton(
-                                onPressed: _carregarDadosHome,
-                                child: const Text('Tentar novamente'),
-                              ),
-                            ],
+                  ? Center(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Text(
+                            _erroConexao!,
+                            style: const TextStyle(fontSize: 17),
+                            textAlign: TextAlign.center,
                           ),
-                        )
-                      : _itensAtivosHome.isEmpty
-                          ? Center(
-                              child: Column(
-                                mainAxisAlignment: MainAxisAlignment.center,
-                                children: [
-                                  Icon(
-                                    Icons.check_circle_outline,
-                                    size: 72,
-                                    color: Colors.green.shade600,
-                                  ),
-                                  const SizedBox(height: 14),
-                                  const Text(
-                                    'Tudo certo por aqui hoje!',
-                                    style: TextStyle(
-                                      fontSize: 20,
-                                      fontWeight: FontWeight.bold,
-                                    ),
-                                    textAlign: TextAlign.center,
-                                  ),
-                                  const SizedBox(height: 6),
-                                  const Text(
-                                    'Toque em "+ Novo remédio" para adicionar um horário.',
-                                    style: TextStyle(
-                                      fontSize: 16,
-                                      color: Colors.black54,
-                                    ),
-                                    textAlign: TextAlign.center,
-                                  ),
-                                ],
-                              ),
-                            )
-                          : RefreshIndicator(
-                              onRefresh: _carregarDadosHome,
-                              child: ListView.separated(
-                                padding: const EdgeInsets.only(bottom: 90),
-                                itemCount: _itensAtivosHome.length,
-                                separatorBuilder: (_, __) =>
-                                    const SizedBox(height: 12),
-                                itemBuilder: (context, index) {
-                                  final item = _itensAtivosHome[index];
-                                  final adiado = item.status == 'ADIADO';
+                          const SizedBox(height: 14),
+                          ElevatedButton(
+                            onPressed: _carregarDadosHome,
+                            child: const Text('Tentar novamente'),
+                          ),
+                        ],
+                      ),
+                    )
+                  : _itensAtivosHome.isEmpty
+                  ? Center(
+                      child: Column(
+                        mainAxisAlignment: MainAxisAlignment.center,
+                        children: [
+                          Icon(
+                            Icons.check_circle_outline,
+                            size: 72,
+                            color: Colors.green.shade600,
+                          ),
+                          const SizedBox(height: 14),
+                          const Text(
+                            'Tudo certo por aqui hoje!',
+                            style: TextStyle(
+                              fontSize: 20,
+                              fontWeight: FontWeight.bold,
+                            ),
+                            textAlign: TextAlign.center,
+                          ),
+                          const SizedBox(height: 6),
+                          const Text(
+                            'Toque em "+ Novo remédio" para adicionar um horário.',
+                            style: TextStyle(
+                              fontSize: 16,
+                              color: Colors.black54,
+                            ),
+                            textAlign: TextAlign.center,
+                          ),
+                        ],
+                      ),
+                    )
+                  : RefreshIndicator(
+                      onRefresh: _carregarDadosHome,
+                      child: ListView.separated(
+                        padding: const EdgeInsets.only(bottom: 90),
+                        itemCount: _itensAtivosHome.length,
+                        separatorBuilder: (_, __) => const SizedBox(height: 12),
+                        itemBuilder: (context, index) {
+                          final item = _itensAtivosHome[index];
+                          final adiado = item.status == 'ADIADO';
+                          final horaPre =
+                              item.horarioPreAviso ??
+                              _adicionarMinutos(item.horario, -5);
 
-                                  return Container(
-                                    padding: const EdgeInsets.all(16),
-                                    decoration: BoxDecoration(
-                                      color: Colors.white,
-                                      borderRadius: BorderRadius.circular(16),
-                                      border: Border.all(
-                                        color: adiado
-                                            ? Colors.orange.shade400
-                                            : Colors.grey.shade300,
-                                        width: 1.5,
-                                      ),
-                                    ),
-                                    child: Column(
-                                      crossAxisAlignment:
-                                          CrossAxisAlignment.stretch,
-                                      children: [
-                                        Row(
-                                          children: [
-                                            Container(
-                                              padding:
-                                                  const EdgeInsets.symmetric(
-                                                    horizontal: 14,
-                                                    vertical: 10,
-                                                  ),
-                                              decoration: BoxDecoration(
-                                                color: adiado
-                                                    ? Colors.orange.shade50
-                                                    : const Color(0xFFE3F0FA),
-                                                borderRadius:
-                                                    BorderRadius.circular(12),
-                                              ),
-                                              child: Text(
-                                                item.horario,
-                                                style: TextStyle(
-                                                  fontSize: 21,
-                                                  fontWeight: FontWeight.bold,
-                                                  color: adiado
-                                                      ? Colors.orange.shade900
-                                                      : _corPrimaria,
-                                                ),
-                                              ),
-                                            ),
-                                            const SizedBox(width: 14),
-                                            Expanded(
-                                              child: Column(
-                                                crossAxisAlignment:
-                                                    CrossAxisAlignment.start,
-                                                children: [
-                                                  Text(
-                                                    item.nomeMedicamento,
-                                                    style: const TextStyle(
-                                                      fontSize: 20,
-                                                      fontWeight:
-                                                          FontWeight.bold,
-                                                    ),
-                                                  ),
-                                                  const SizedBox(height: 4),
-                                                  Text(
-                                                    'Comprimidos: ${item.comprimidos}',
-                                                    style: const TextStyle(
-                                                      fontSize: 16,
-                                                      color: Colors.black87,
-                                                    ),
-                                                  ),
-                                                  if (adiado) ...[
-                                                    const SizedBox(height: 2),
-                                                    Text(
-                                                      'Adiado para ${item.horario}',
-                                                      style: TextStyle(
-                                                        fontSize: 14,
-                                                        fontWeight:
-                                                            FontWeight.w600,
-                                                        color: Colors
-                                                            .orange.shade800,
-                                                      ),
-                                                    ),
-                                                  ],
-                                                ],
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                        const SizedBox(height: 14),
-                                        Row(
-                                          children: [
-                                            Expanded(
-                                              child: ElevatedButton(
-                                                style: ElevatedButton.styleFrom(
-                                                  backgroundColor:
-                                                      Colors.green.shade700,
-                                                  foregroundColor: Colors.white,
-                                                  padding: const EdgeInsets
-                                                      .symmetric(vertical: 14),
-                                                  shape: RoundedRectangleBorder(
-                                                    borderRadius:
-                                                        BorderRadius.circular(
-                                                          12,
-                                                        ),
-                                                  ),
-                                                ),
-                                                onPressed: () =>
-                                                    _marcarTomado(item, index),
-                                                child: const Text(
-                                                  'TOMADO',
-                                                  style: TextStyle(
-                                                    fontSize: 16,
-                                                    fontWeight: FontWeight.bold,
-                                                  ),
-                                                ),
-                                              ),
-                                            ),
-                                            const SizedBox(width: 10),
-                                            Expanded(
-                                              child: OutlinedButton(
-                                                style: OutlinedButton.styleFrom(
-                                                  foregroundColor:
-                                                      Colors.orange.shade800,
-                                                  side: BorderSide(
-                                                    color:
-                                                        Colors.orange.shade700,
-                                                    width: 1.5,
-                                                  ),
-                                                  padding: const EdgeInsets
-                                                      .symmetric(vertical: 14),
-                                                  shape: RoundedRectangleBorder(
-                                                    borderRadius:
-                                                        BorderRadius.circular(
-                                                          12,
-                                                        ),
-                                                  ),
-                                                ),
-                                                onPressed: () =>
-                                                    _abrirOpcoesAdiar(item),
-                                                child: const Text(
-                                                  'ADIADO',
-                                                  style: TextStyle(
-                                                    fontSize: 16,
-                                                    fontWeight: FontWeight.bold,
-                                                  ),
-                                                ),
-                                              ),
-                                            ),
-                                          ],
-                                        ),
-                                      ],
-                                    ),
-                                  );
-                                },
+                          return Container(
+                            padding: const EdgeInsets.all(16),
+                            decoration: BoxDecoration(
+                              color: Colors.white,
+                              borderRadius: BorderRadius.circular(16),
+                              border: Border.all(
+                                color: adiado
+                                    ? Colors.orange.shade400
+                                    : Colors.grey.shade300,
+                                width: 1.5,
                               ),
                             ),
+                            child: Column(
+                              crossAxisAlignment: CrossAxisAlignment.stretch,
+                              children: [
+                                Row(
+                                  children: [
+                                    Container(
+                                      padding: const EdgeInsets.symmetric(
+                                        horizontal: 14,
+                                        vertical: 10,
+                                      ),
+                                      decoration: BoxDecoration(
+                                        color: adiado
+                                            ? Colors.orange.shade50
+                                            : const Color(0xFFE3F0FA),
+                                        borderRadius: BorderRadius.circular(12),
+                                      ),
+                                      child: Text(
+                                        item.horario,
+                                        style: TextStyle(
+                                          fontSize: 21,
+                                          fontWeight: FontWeight.bold,
+                                          color: adiado
+                                              ? Colors.orange.shade900
+                                              : _corPrimaria,
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 14),
+                                    Expanded(
+                                      child: Column(
+                                        crossAxisAlignment:
+                                            CrossAxisAlignment.start,
+                                        children: [
+                                          Text(
+                                            item.nomeMedicamento,
+                                            style: const TextStyle(
+                                              fontSize: 20,
+                                              fontWeight: FontWeight.bold,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 4),
+                                          Text(
+                                            'Comprimidos: ${item.comprimidos}',
+                                            style: const TextStyle(
+                                              fontSize: 16,
+                                              color: Colors.black87,
+                                            ),
+                                          ),
+                                          const SizedBox(height: 2),
+                                          Text(
+                                            '🔔 Alarmes: $horaPre e ${item.horario}',
+                                            style: const TextStyle(
+                                              fontSize: 13,
+                                              color: Colors.black54,
+                                            ),
+                                          ),
+                                          if (adiado) ...[
+                                            const SizedBox(height: 2),
+                                            Text(
+                                              'Adiado para ${item.horario}',
+                                              style: TextStyle(
+                                                fontSize: 14,
+                                                fontWeight: FontWeight.w600,
+                                                color: Colors.orange.shade800,
+                                              ),
+                                            ),
+                                          ],
+                                        ],
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                                const SizedBox(height: 14),
+                                Row(
+                                  children: [
+                                    Expanded(
+                                      child: ElevatedButton(
+                                        style: ElevatedButton.styleFrom(
+                                          backgroundColor:
+                                              Colors.green.shade700,
+                                          foregroundColor: Colors.white,
+                                          padding: const EdgeInsets.symmetric(
+                                            vertical: 14,
+                                          ),
+                                          shape: RoundedRectangleBorder(
+                                            borderRadius: BorderRadius.circular(
+                                              12,
+                                            ),
+                                          ),
+                                        ),
+                                        onPressed: () =>
+                                            _marcarTomado(item, index),
+                                        child: const Text(
+                                          'TOMADO',
+                                          style: TextStyle(
+                                            fontSize: 16,
+                                            fontWeight: FontWeight.bold,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                    const SizedBox(width: 10),
+                                    Expanded(
+                                      child: OutlinedButton(
+                                        style: OutlinedButton.styleFrom(
+                                          foregroundColor:
+                                              Colors.orange.shade800,
+                                          side: BorderSide(
+                                            color: Colors.orange.shade700,
+                                            width: 1.5,
+                                          ),
+                                          padding: const EdgeInsets.symmetric(
+                                            vertical: 14,
+                                          ),
+                                          shape: RoundedRectangleBorder(
+                                            borderRadius: BorderRadius.circular(
+                                              12,
+                                            ),
+                                          ),
+                                        ),
+                                        onPressed: () =>
+                                            _abrirOpcoesAdiar(item),
+                                        child: const Text(
+                                          'ADIADO',
+                                          style: TextStyle(
+                                            fontSize: 16,
+                                            fontWeight: FontWeight.bold,
+                                          ),
+                                        ),
+                                      ),
+                                    ),
+                                  ],
+                                ),
+                              ],
+                            ),
+                          );
+                        },
+                      ),
+                    ),
             ),
           ],
         ),

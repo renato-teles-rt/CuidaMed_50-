@@ -88,8 +88,9 @@ class _PainelVinculoViewState extends State<PainelVinculoView> {
       await _carregarVinculos();
       if (!mounted) return;
 
-      final VinculoFamiliarModel? vinculoRecente =
-          _vinculos.isNotEmpty ? _vinculos.first : null;
+      final VinculoFamiliarModel? vinculoRecente = _vinculos.isNotEmpty
+          ? _vinculos.first
+          : null;
 
       Navigator.pushReplacement(
         context,

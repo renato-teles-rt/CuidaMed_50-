@@ -1,6 +1,7 @@
 import 'package:flutter/material.dart';
 
 import '../models/usuario_model.dart';
+import '../services/session_service.dart';
 import 'home_paciente_view.dart';
 import 'painel_vinculo_view.dart';
 
@@ -8,6 +9,29 @@ class EscolhaCuidadorView extends StatelessWidget {
   final UsuarioModel usuario;
 
   const EscolhaCuidadorView({super.key, required this.usuario});
+
+  Future<void> _abrirHomePaciente(BuildContext context) async {
+    await SessionService.salvarSessao(usuario);
+    await SessionService.definirPacienteAlvoId(null);
+    if (!context.mounted) return;
+    Navigator.pushReplacement(
+      context,
+      MaterialPageRoute(
+        builder: (_) => HomePacienteView(usuario: usuario),
+      ),
+    );
+  }
+
+  Future<void> _abrirPainelVinculo(BuildContext context) async {
+    await SessionService.salvarSessao(usuario);
+    if (!context.mounted) return;
+    Navigator.pushReplacement(
+      context,
+      MaterialPageRoute(
+        builder: (_) => PainelVinculoView(usuario: usuario),
+      ),
+    );
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -73,14 +97,7 @@ class EscolhaCuidadorView extends StatelessWidget {
                     borderRadius: BorderRadius.circular(14),
                   ),
                 ),
-                onPressed: () {
-                  Navigator.pushReplacement(
-                    context,
-                    MaterialPageRoute(
-                      builder: (_) => HomePacienteView(usuario: usuario),
-                    ),
-                  );
-                },
+                onPressed: () => _abrirHomePaciente(context),
                 icon: const Icon(Icons.person_outline, size: 26),
                 label: const Text(
                   'Não agora, usar sozinho',
@@ -96,14 +113,7 @@ class EscolhaCuidadorView extends StatelessWidget {
                     borderRadius: BorderRadius.circular(14),
                   ),
                 ),
-                onPressed: () {
-                  Navigator.pushReplacement(
-                    context,
-                    MaterialPageRoute(
-                      builder: (_) => PainelVinculoView(usuario: usuario),
-                    ),
-                  );
-                },
+                onPressed: () => _abrirPainelVinculo(context),
                 icon: const Icon(
                   Icons.person_add_alt_1,
                   size: 26,
